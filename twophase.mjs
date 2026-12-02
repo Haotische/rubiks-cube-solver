@@ -3,6 +3,9 @@
 // 2013-2017 Petri Lehtinen <petri@digip.org>", "Copyright (c) 2018 Ludovic Fernandez"), ported to an ES module on
 // typed arrays, with one change of driver: solve() keeps searching after its first solution for shorter ones, as
 // Kociemba's own Cube Explorer does, until a node budget is spent. Deterministic: it counts nodes, never the clock.
+// The search's hot loops are additionally flattened (local table bindings, hoisted row bases, a tabled slice
+// move and parity, inlined distance checks) without changing the traversal, the node counting or any value the
+// search can return: at equal budgets it visits the same nodes and returns the same solutions as the plain port.
 //
 //   initTables()                                     builds the tables once (about a second)
 //   solve(cube, {maxLength, nodes, first})           {moves, nodes}: the shortest solution it found within maxLength
@@ -185,6 +188,12 @@ const PARITY_MOVE = [
   [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1],
   [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
 ];
+/** PARITY_MOVE flattened: PARITY_FLAT[parity * 18 + move], one flat lookup in the phase-2 loop. */
+const PARITY_FLAT = new Uint8Array(36);
+for (let p = 0; p < 2; p++) for (let m = 0; m < 18; m++) PARITY_FLAT[p * 18 + m] = PARITY_MOVE[p][m];
+/** The face of each move number: FACE_OF[m] = (m / 3) | 0, tabled to keep divisions out of the loops. */
+const FACE_OF = new Uint8Array(18);
+for (let m = 0; m < 18; m++) FACE_OF[m] = (m / 3) | 0;
 
 /** Phase 2's moves: U, U2, U', R2, F2, D, D2, D', L2, B2. */
 const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
@@ -195,14 +204,14 @@ for (const m of MOVES2) IN_MOVES2[m] = 1;
 const NEXT1 = Array.from({ length: 7 }, (_, last) => {
   const out = [];
   for (let face = 0; face < 6; face++) if (last === 6 || (face !== last && face !== last - 3)) for (let p = 0; p < 3; p++) out.push(face * 3 + p);
-  return Int8Array.from(out);
+  return out;
 });
-const NEXT2 = Array.from({ length: 7 }, (_, last) => Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3))));
+const NEXT2 = Array.from({ length: 7 }, (_, last) => MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3)));
 
 const T = {};
 
 function moveTable(corners, coord, size) {
-  const table = new Int32Array(size * 18);
+  const table = new Uint16Array(size * 18);
   const cube = new Cube();
   const apply = corners ? 'cornerMultiply' : 'edgeMultiply';
   for (let i = 0; i < size; i++) {
@@ -267,6 +276,16 @@ export function initTables() {
       T.merge[x * 336 + y] = v === -1 ? -1 : COORD.URtoDF.get(b);
     }
   }
+  // The slice coordinate's own move table: sliceMove[s * 18 + m] is the slice coordinate (FRtoBR / 24)
+  // after move m, read off the FRtoBR table at the slice's representative permutation 0 — the same
+  // values the search used to compute inline as (FRtoBR[s * 24 * 18 + m] / 24) | 0, tabled so the
+  // phase-1 inner loop needs neither the wide index nor the division.
+  T.sliceMove = new Uint16Array(N_SLICE1 * 18);
+  for (let s = 0; s < N_SLICE1; s++) {
+    const src = s * 24 * 18;
+    const dst = s * 18;
+    for (let m = 0; m < 18; m++) T.sliceMove[dst + m] = (T.FRtoBR[src + m] / 24) | 0;
+  }
   const all = Array.from({ length: 18 }, (_, m) => m);
   T.sliceTwist = pruningTable(N_SLICE1 * N_TWIST, all, (i, m) => {
     const slice = i % N_SLICE1;
@@ -318,25 +337,50 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
-  const dist2 = (urtodf, urftodlf, frtobr, parity) =>
-    Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
+  // The tables as locals: the search loops below index them millions of times, and a local
+  // binding is cheaper than a property load on T at every access. Same arrays, same values.
+  const flipT = T.flip;
+  const twistT = T.twist;
+  const frT = T.FRtoBR;
+  const sliceMoveT = T.sliceMove;
+  const sliceFlipT = T.sliceFlip;
+  const sliceTwistT = T.sliceTwist;
+  const urtodfT = T.URtoDF;
+  const urftodlfT = T.URFtoDLF;
+  const urtoulT = T.URtoUL;
+  const ubtodfT = T.UBtoDF;
+  const mergeT = T.merge;
+  const p2dfT = T.sliceURtoDFParity;
+  const p2dlfT = T.sliceURFtoDLFParity;
 
+  // dist1 / dist2, inlined at their call sites below (they were closures called once per node).
+  // A pruning table holds 0 only at its solved index, so dist === 0 exactly when every
+  // coordinate is 0; the leaf checks use that instead of the table reads.
+
+  // phase2 returns 1 when the path solves the cube, 2 when the node budget ran out
+  // (the shared `stop` is set as well), 0 otherwise: the outcome travels in the return
+  // value instead of a read of the shared flag after every child.
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
     if (++spent > nodes) {
       stop = true;
-      return false;
+      return 2;
     }
-    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
+    if (togo === 0) return urtodf === 0 && urftodlf === 0 && frtobr === 0 && parity === 0 ? 1 : 0;
+    const i2 = (N_SLICE2 * urtodf + frtobr) * 2 + parity;
+    const j2 = (N_SLICE2 * urftodlf + frtobr) * 2 + parity;
+    if (Math.max(p2dfT[i2], p2dlfT[j2]) > togo) return 0;
     const next = NEXT2[last];
+    const dB = urtodf * 18;
+    const cB = urftodlf * 18;
+    const sB = frtobr * 18;
+    const pB = parity * 18;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
-      if (stop) return false;
+      const rc = phase2(depth + 1, togo - 1, urtodfT[dB + m], urftodlfT[cB + m], frT[sB + m], PARITY_FLAT[pB + m], FACE_OF[m]);
+      if (rc) return rc;
     }
-    return false;
+    return 0;
   }
 
   function startPhase2(d1) {
@@ -347,43 +391,54 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     let ubtodf = ubtodf0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
-      urftodlf = T.URFtoDLF[urftodlf * 18 + m];
-      frtobr = T.FRtoBR[frtobr * 18 + m];
-      parity = PARITY_MOVE[parity][m];
-      urtoul = T.URtoUL[urtoul * 18 + m];
-      ubtodf = T.UBtoDF[ubtodf * 18 + m];
+      urftodlf = urftodlfT[urftodlf * 18 + m];
+      frtobr = frT[frtobr * 18 + m];
+      parity = PARITY_FLAT[parity * 18 + m];
+      urtoul = urtoulT[urtoul * 18 + m];
+      ubtodf = ubtodfT[ubtodf * 18 + m];
     }
-    const urtodf = T.merge[urtoul * 336 + ubtodf];
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    const d2min = dist2(urtodf, urftodlf, frtobr, parity);
+    const urtodf = mergeT[urtoul * 336 + ubtodf];
+    const last = d1 === 0 ? 6 : FACE_OF[path[d1 - 1]];
+    const i2 = (N_SLICE2 * urtodf + frtobr) * 2 + parity;
+    const j2 = (N_SLICE2 * urftodlf + frtobr) * 2 + parity;
+    const d2min = Math.max(p2dfT[i2], p2dlfT[j2]);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
+      const rc = phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last);
+      if (rc === 1) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
         if (first) stop = true;
-        return;
+        return stop;
       }
-      if (stop) return;
+      if (rc === 2 || stop) return stop;
     }
+    return stop;
   }
 
+  // phase1 returns whether the search must stop (budget spent, or a `first` solution
+  // banked below): again the flag travels in the return value, not a shared-flag read.
   function phase1(depth, togo, flip, twist, slice, last) {
     if (++spent > nodes) {
       stop = true;
-      return;
+      return true;
     }
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
-      return;
+      if (flip === 0 && twist === 0 && slice === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) return startPhase2(depth);
+      return false;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (Math.max(sliceFlipT[N_SLICE1 * flip + slice], sliceTwistT[N_SLICE1 * twist + slice]) > togo) return false;
     const next = NEXT1[last];
+    const fB = flip * 18;
+    const tB = twist * 18;
+    const sB = slice * 18;
+    const nt = togo - 1;
+    const nd = depth + 1;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
-      if (stop) return;
+      if (phase1(nd, nt, flipT[fB + m], twistT[tB + m], sliceMoveT[sB + m], FACE_OF[m])) return true;
     }
+    return false;
   }
 
   for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);

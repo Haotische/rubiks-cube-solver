@@ -1,8 +1,15 @@
-// Rubik's cube solver entry for make.fun's rubiks-cube-solver-01 — v3 driver.
+// Rubik's cube solver entry for make.fun's rubiks-cube-solver-01 — v4 driver.
 //
-// Same two-phase engine (twophase.mjs, after cubejs 1.3.2, MIT — see NOTICE) and the same six
-// views (views.mjs) as v1. Passes 1-3 are v2's hunt, unchanged, so no cube can end worse than
-// v2 left it; pass 4 spends what budget is left on deep dives at the longest cubes. The hunt:
+// The same two-phase algorithm and the same six views (views.mjs) as the earlier versions, on an
+// engine (twophase.mjs, after cubejs 1.3.2, MIT — see NOTICE) whose hot loops are flattened —
+// local table bindings, hoisted row bases, tabled slice/parity moves, inlined distance checks —
+// so each search node costs less time. The traversal, the node counting and every returned
+// solution at a given budget are unchanged; the speed dividend is spent below, in the budgets:
+// the first hunt's per-cube cap is trimmed to just past where its last improving call lands
+// (measured on the practice set), the deep hunt's caps are trimmed to what its two winning
+// cubes actually consume, and everything saved goes to the deep dive's global budget, which
+// grows from 150M to 540M nodes — enough for a second cube's full shot sequence after the
+// first one's win. The hunt:
 //   1. a first solution (at most 22 moves) is locked in for every cube, so every instance is
 //      answered whatever happens later;
 //   2. v1's length hunt, unchanged: for target = best-1 down, a decision search (any solution
@@ -14,8 +21,8 @@
 //      one, shortest first (their remaining wins are the cheapest to reach), with decision
 //      searches 14x v1's per-call budget in every view, retrying a view that just paid off;
 //   4. a deep dive the deep hunt cannot afford: the cubes still longest are attacked one by
-//      one, longest first (their par gaps are the largest), with single decision searches
-//      over 50x v1's per-call budget. The identity view is the one passes 1-3 already search
+//      one, longest first (their par gaps are the largest), with single decision searches at
+//      50x v1's per-call budget. The identity view is the one passes 1-3 already search
 //      at every scale, so the dive leads with the two axis rotations — a fresh U-D pairing is
 //      where an outsized budget changes the search's luck most — then the identity, then the
 //      inverses. A cube that pays off is banked and left: the next cube's first shot is worth
@@ -34,12 +41,12 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const START = Date.now();
 const BRAKE_MS = 52000;
 const PER_CALL = 2500000; // nodes per decision search in the first hunt
-const PER_CUBE = 45000000; // nodes per cube across the first hunt
+const PER_CUBE = 20000000; // nodes per cube across the first hunt (past its last improving call)
 const DEEP_CALL = 35000000; // nodes per decision search in the deep hunt
-const DEEP_CUBE = 160000000; // nodes per cube across the deep hunt
-const DEEP_GLOBAL = 300000000; // nodes across the whole deep hunt
-const DIVE_CALL = 135000000; // nodes per decision search in the deep dive
-const DIVE_GLOBAL = 150000000; // nodes across the whole deep dive
+const DEEP_CUBE = 150000000; // nodes per cube across the deep hunt
+const DEEP_GLOBAL = 247000000; // nodes across the whole deep hunt (what its winning cubes consume)
+const DIVE_CALL = 125000000; // nodes per decision search in the deep dive
+const DIVE_GLOBAL = 540000000; // nodes across the whole deep dive
 
 initTables();
 const ids = readdirSync(I).sort();
@@ -68,7 +75,7 @@ for (const id of ids) {
   jobs.push({ id, cube, best, views: viewsOf(cube) });
 }
 
-// Pass 2: v1's length hunt, unchanged.
+// Pass 2: v1's length hunt, with the per-cube cap trimmed as described in the header.
 for (const job of jobs) {
   if (Date.now() - START > BRAKE_MS) break;
   const views = job.views;
