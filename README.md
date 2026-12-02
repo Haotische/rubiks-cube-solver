@@ -20,10 +20,24 @@ instead of a first-solution search:
    different pair of faces on the U-D axis (`views.mjs`), and the inverse of each. A view's
    solution maps back to the original cube at the same length, and the search's luck
    differs per view, so the shortest over views beats any single view.
+3. A deep hunt the first hunt cannot afford: cubes still at 18+ moves are attacked one by
+   one, shortest first (their remaining wins are the cheapest to reach), with decision
+   searches at 14x the per-call budget of step 2 in every view, retrying a view that just
+   paid off at the new target before moving on, until the cube reaches 16 moves or its
+   budget is spent.
+4. A deep dive the deep hunt cannot afford: the cubes still longest are attacked one by
+   one, longest first (their par gaps are the largest), with single decision searches at
+   over 50x the per-call budget of step 2. The identity view is the one steps 1-3 already
+   search at every scale, so the dive leads with the two axis rotations - a fresh U-D
+   pairing is where an outsized budget changes the search's luck most - then the identity,
+   then the inverses. A cube that pays off is banked and left: the next cube's first shot
+   is worth more than a second shot at a harder target on the same cube. Steps 1-3 are
+   unchanged from the previous version, so no cube can end worse than they left it.
 
 The hunt is budgeted in search nodes, never the clock, so two runs write the same bytes;
-a 50-second wall-clock brake only guards against a far slower machine than the one the
+a 52-second wall-clock brake only guards against a far slower machine than the one the
 budgets were sized on.
 
-On the kit's practice set this scores 711,317 against the house baseline's 564,967
-(both measured with the kit's own scorer), in about 24 seconds of the 60-second budget.
+On the kit's practice set this scores 767,083 against the house baseline's 564,967 and
+the previous version's 736,594 (all measured with the kit's own scorer), in about 44
+seconds of the 60-second budget.
